@@ -40,3 +40,7 @@ Claude Code, so that `~/.claude/skills/strata-tuning/SKILL.md` exists.
 
 This is independent of the Strata project. File and tool names (`iq_pack.py`, `STRATA_*` switches, flags) were correct
 for Strata 0.2.27 and may have changed; check the current source tree.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
