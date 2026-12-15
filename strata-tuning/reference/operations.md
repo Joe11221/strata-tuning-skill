@@ -1,48 +1,50 @@
-# Operating a Strata host (template)
+# Describing your setup (template)
 
-Copy this into a private notes file for your host and fill it in. Nothing here is specific to one machine.
+Fill this in for your server and keep it with your own notes. Each section ends with the choices it affects.
 
-## The box
+## Hardware
 
-| GPU | Card (VRAM, compute capability) | PCIe slot / link | Use |
-|---|---|---|---|
-| 0 | | | |
+| GPU index | Card | VRAM | Compute capability / arch | PCIe link (measured) | Reserved for other work? |
+|---|---|---|---|---|---|
+| | | | | | |
 
-Also record: power limits, CPU model and core count, CPU governor, RAM, where models live (local NVMe vs network
-mount, and whether the mount can be missing after boot), and the measured PCIe bandwidth per card (the engine prints
-it at start; see `methodology.md`).
+Also: CPU model, physical cores, RAM, power limits, and where model files live (local disk or a mount that might be
+missing at boot).
 
-Keep card order in mind: the profile's `gpu` list sets the stage order, and the last stage runs the output head and
-the MTP drafter, so it should be the fastest card (see `levers.md`).
+Affects: single GPU or layer split, card order, whether per-card tables apply (`levers.md`), CPU worker count, how
+much pinned RAM you can give KV.
 
-## Serving
+## Model
 
-- One Strata container at a time, every model on one port, so clients see a single endpoint.
-- An env file holds the profile name, the port and the image; the compose file reads them.
-- Profiles are JSON files in a config directory; keep a copy in version control.
-- A selector script switches the served model. It should: list entries, switch by name, show status, wait until nothing
-  is in flight before switching, then wait for `/health` to report the model loaded.
-- For a one-off test image without editing the selector: back up the env file, bring the container up with the
-  profile, port and image set on the command line, and restore with the selector afterwards.
-- Health: `GET /health` (no auth) gives model, family, max context, images, loaded. Activity: `GET /v1/status` (bearer
-  key) gives `activity.in_flight` and `last_request_at`.
+Family, quant, dense or MoE, resident or streaming at your context size, drafter or not, vision or not.
 
-## Other users of the server
+Affects: which bottleneck to expect, which levers apply, the conversion route.
 
-List every client that talks to the port (agent sessions, editor plugins, web UIs that poll the model list) and who to
-tell before and after a switch window. Some clients follow whichever model is live and need a `models` entry for a new
-one: report the entry, the owner edits their own client config.
+## Deployment
+
+- How Strata runs: container, systemd service, or by hand. Where profiles live and which one is live.
+- How you switch models. A script that waits for the server to go idle and then for `/health` to report the model
+  loaded saves mistakes. Back up whatever it edits before changing it.
+- Endpoints: `GET /health` (model, family, context, images, loaded) and `GET /v1/status` (in flight, last request).
+  Check the names in your version.
+- How you test a new build without touching production: a second port, or a temporary override you restore.
+
+## Users
+
+Who sends requests, from where, and how to warn them before a switch. Clients that need a config entry for a new model
+name.
+
+Affects: whether benchmarks need idle-gating (`methodology.md`), when you can switch, and whether single-request
+speed or total throughput matters more.
 
 ## Adding a model
 
-1. Copy the best profile for the model's family; change paths, `model_name` (unique per model so clients can tell them
-   apart) and only what you are testing.
-2. Add a selector entry: name, profile, port, client id, one-line description with speed and purpose, and an image
-   line with the date, the reason and the rollback image. Back up the selector first and sync the repo copy.
-3. Keep engine layers off any GPU reserved for another service.
+1. Start from the closest working profile for the same family. Change paths, a model name that clients can tell
+   apart, and only what you are testing.
+2. Record the profile, the build it runs on, and the previous production profile for rollback.
+3. Keep engine work off reserved cards.
 
 ## Records
 
-- A doc section per model or experiment: provenance, flags, results, what was not measured (`reporting.md`).
-- Log results files next to the profile name and date so a number can be traced back to a run.
-- No git commits or pushes unless the owner asks.
+Keep one record per model or experiment: provenance, flags, results, and what you did not measure (`reporting.md`).
+Name results files by profile and date so every number traces back to a run.

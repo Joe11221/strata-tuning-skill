@@ -1,20 +1,22 @@
 # strata-tuning
 
-An agent skill for bringing up, converting, tuning and benchmarking LLMs on a Strata
-inference server: multi-GPU, GGUF, MoE models with speculative decoding.
+An agent skill for bringing up, converting, tuning and benchmarking LLMs on a Strata inference server. It covers a
+single GPU or a layer split, dense or MoE models, and runs with or without speculative decoding.
 
 It is a method and a catalogue of levers. It covers:
 
-- hard rules from past mistakes: full hashes, no unrequested weight or sampling changes, reports that list every flag;
-- a workflow from "decide the target" to "restore production";
-- how to find the bottleneck (window timing, nsys, per-stage prompt timing, expert hit rates);
-- every lever tried on one mixed-GPU reference box, with the measured effect and a keep/drop verdict;
-- GGUF intake, conversion, donor-tensor and BF16-copy decisions;
-- when settings run out: building and deploying an engine change, before/after checks, writing it up for upstream;
-- a reporting standard and the mistakes that produced the rules.
+- rules from past mistakes: full hashes, no unrequested weight or sampling changes, reports that list every flag;
+- describing your setup first, since most choices depend on it;
+- a workflow from setting a target to restoring production;
+- classifying the bottleneck (expert misses, stages taking turns, kernels, drafter, prompt chunking) before picking
+  a lever;
+- each lever with when it applies, how to test it, and an example result;
+- model intake, conversion, type mismatches and BF16 copies;
+- when settings run out: building, checking and proposing an engine change;
+- a reporting standard.
 
-The numbers in `reference/levers.md` come from one reference box (RTX 2080 Ti, two RTX 3060, Tesla V100, PCIe Gen3 x8,
-Strata 0.2.27). Each shows the size of an effect. Measure on your own hardware before you rely on one.
+Example results come from one machine with four mixed NVIDIA cards and Strata 0.2.27. They show what a lever can do
+there, not what it will do on yours.
 
 ## Layout
 
@@ -23,10 +25,10 @@ strata-tuning/
   SKILL.md                 entry point (frontmatter + rules + workflow)
   reference/
     methodology.md         targets, tests, noise control, bottleneck probes
-    levers.md              every lever, effect, verdict
+    levers.md              levers by bottleneck, when each applies
     conversion.md          GGUF intake and conversion
     engine-work.md         engine changes, deploy, upstream write-ups
-    operations.md          template for your host notes
+    operations.md          template for describing your setup
     reporting.md           report standard
     mistakes.md            mistakes and the rules they produced
 ```

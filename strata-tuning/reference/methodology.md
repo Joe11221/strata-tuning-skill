@@ -1,135 +1,128 @@
 # Methodology: targets, tests, finding the bottleneck
 
-Numbers are from the reference box: RTX 2080 Ti (sm_75), two RTX 3060 (sm_86) and a Tesla V100 (sm_70) as the last
-stage, each on PCIe Gen3 x8, a 10-core Xeon, Strata 0.2.27. "Qwen4" = a 35B-A3B MoE at Q6_K (every expert in VRAM).
-"Hui" = a Flash-Next IQ3_S MoE (about half the experts in VRAM, the rest on CPU).
+## The example machine
+
+Several files quote results from one machine. They are examples, not expectations.
+
+- Four mixed NVIDIA cards in a layer split: RTX 2080 Ti (sm_75), two RTX 3060 (sm_86), and a Tesla V100 (sm_70) as the
+  last stage. Each card was on PCIe Gen3 x8. 10-core Xeon, Strata 0.2.27.
+- **Qwen4-35B-A3B Q6_K_XL:** an MoE with every expert resident in VRAM and an MTP drafter.
+- **Flash-Next IQ3_S:** an MoE with about half its experts in VRAM, the rest computed on the CPU.
 
 ## 1. Targets
 
-Set a number before tuning, in the owner's words, with the conditions. The Qwen4 history:
+Set a number with its conditions before tuning: slots served, context size, thinking on or off, single request vs
+concurrent, where the image reader sits. Raise the target once you meet it.
 
-| Step | Target | Outcome |
-|---|---|---|
-| Flags only | "≥95-100 tok/s decode and ≥2,500 tok/s prefill on a 16K prompt, single request, 4 slots served"; stretch to 115, then 130 if upside remains | ~103 / ~3,030 with the fastest card last |
-| Engine switches | 115-120 decode, keep 16K ≥2,500 | 133-137 decode, 16K about 3,060 |
-| After that | 150-160 decode and ≥4,000 16K prefill | prefill met (4,308-4,334); decode stopped at ~141 |
+Example progression on the example machine (Qwen4-35B-A3B):
 
-Conditions matter as much as the number: slots served, context size, thinking on or off, image reader placement.
+| Target | Outcome |
+|---|---|
+| ≥95-100 tok/s decode, ≥2,500 tok/s 16K prefill, single request, settings only | ~103 / ~3,030 after card order and split |
+| 115-120 decode, keep prefill | 133-137 after engine switches |
+| 150-160 decode, ≥4,000 prefill | prefill met; decode stopped at ~141 |
 
-**Judging whether a target is reachable.** After the third round the 3060 stages already ran at about 75% of their
-memory bandwidth, and a different split decoded about 3% faster but dropped 16K prefill to 3,600. So 150-160 needed
-kernel work on the slowest stage or a better drafter, not flags. When a target is out of reach, say so with per-stage
-numbers instead of turning more knobs. A lever whose counters predict under 5% (see 4.6) is not worth building.
+**Is the target reachable?** If the busiest GPU already runs near its memory bandwidth, or each candidate trades
+decode against prefill, more settings won't get you there. Say so with the per-stage numbers. Before building
+anything, estimate its payoff from counters (section 4.5). A change predicted to gain about 2% rarely pays.
 
 ## 2. Tests
 
+Build these around the server's OpenAI-compatible API. Pick the ones that match your goal.
+
 | Test | What it gives | When |
 |---|---|---|
-| Sniff | 2 decode runs (~400 tokens, temperature 0, thinking off), draft acceptance, one fresh ~16K prompt | Every candidate; run twice |
-| Thinking decode | decode with effort high | When users live at high effort |
-| Long prompts | prefill and decode after 60K / 120K / 200K+ | On the winner; before changing context or `--kv-resident` |
-| Concurrency | 1 vs N at once, mixed read/write | When slots or concurrency settings change |
-| Images | time to first token, correctness | Image reader moves, new model |
-| Sampling probe | which sampling params the server honours | New server image or family |
-| Thinking length | thinking tokens, wall time, correctness on ~13 prompts | Fine-tunes that change thinking |
-| Coding quality | a ~25-task subset, 3 seeds, pass@1 with CI, paired per-task comparison, runaways | Any model you might serve |
-| Standard | Strata's own `strata bench run --url <server>` protocol | Benchmark reports for upstream |
-
-Write the scripts you need around the server's OpenAI-compatible API; the shape matters more than the language.
+| Short sniff | Decode speed over a few ~400-token outputs at temperature 0, draft acceptance if speculative, one fresh mid-size prompt for prefill | Every candidate, more than once |
+| Thinking decode | Decode with reasoning on, at the effort your users run | Reasoning models |
+| Long prompts | Prefill and decode after long contexts (for example 60K, 120K+) | On the winner; before changing context or KV placement |
+| Concurrency | Total and per-request speed at 1 and at N requests, with N no higher than the slot count | When throughput matters or slot settings change |
+| Images | Time to first token and correctness | Vision models; when the image reader moves |
+| Sampling probe | Which sampling parameters the server honours | New server build or model family |
+| Quality | Pass rate with a confidence interval on tasks like your users' tasks, several seeds, paired per-task against the current model | Before serving a model |
+| Strata's own benchmark | `strata bench run` | Results you will compare with others |
 
 ## 3. Keeping the numbers honest
 
 | Risk | What to do |
 |---|---|
-| Cached prompts or images | Every prompt carries a timestamp nonce; image tests use never-seen images. A repeat came back in 0.1 s. |
-| Someone else using the server | Idle-gate each step: `/v1/status` shows `in_flight == 0` and no request in the last 60-120 s. Redo the step if the request counter grew by more than your own requests. Outside traffic caused a 25 tok/s outlier once. |
-| Two test runners at once | Happened three times (a waiter matched its own command line in `pgrep`). Clashing runs show as no drafting and decode stuck near 80 tok/s. Discard them and rerun. Use one chain script and wait on PIDs. |
-| Run-to-run noise | Decode varies about ±5 tok/s (132.8-150.3 within one config). Six prompts of 400 tokens per run, median and mean both reported, repeats for anything within 5% of the alternative. Keep a change only if it beats the noise (≥5% decode with no prefill loss; for quality, the paired difference must clear its CI). |
-| Stale baseline | Rerun the baseline next to the candidate the same day. |
-| A change that alters output | Compare 10 fixed greedy prompts to a reference **and** to a second start of the unchanged engine (the noise floor). Window-size changes (pipeline, `--spec`, draft vocab, split) change near-tie words but are repeatable start to start; read the differing answers. A change that rewrites most text was rejected. |
-| Single-request gain that costs concurrency | Always run N at once too. One round cost 9% aggregate (262.7 → 239.9 tok/s) and was reported as the one cost. |
-| Benchmark overfitting | Run the full suites once, on the final candidate only; use sniffs for everything else. |
-| Concurrency above slot count | 3 slots means at most 3 in flight. A half-resident MoE is fastest one at a time (70 tok/s alone vs ~52 total at 4). |
-| Thinking runaways | Cap `max_tokens`; count runs that hit it and whether they still passed. |
-| Different settings on each side | Effort, temperature, top_p/top_k, `max_tokens`, seeds, concurrency must match. If they differ, say so and rerun if it matters. |
-| The wrong binary | `sha256sum` the engine inside the running container before reporting (see `engine-work.md`). |
+| Cached prompts or images | Strata caches prompts and images (a repeat came back in 0.1 s). Put a nonce in every prompt and use unseen images. |
+| Other traffic | On a shared server, check the activity endpoint before each step (nothing in flight, no recent requests) and redo any step that overlapped other requests. |
+| Two of your own runs at once | Run one chain script and wait on PIDs or lock files, not `pgrep -f`. Overlapping runs show up as missing drafts and flat decode. |
+| Run-to-run noise | Measure your own noise band: repeat one config several times. On the example machine decode varied about ±5% (132.8-150.3 tok/s in one config). Report median and mean, and repeat any candidate within the noise of the alternative. |
+| Stale baseline | Measure the baseline in the same session as the candidate. |
+| A change that alters output | Compare fixed greedy prompts against a reference and against a second start of the unchanged build. That second start is your noise floor (see `engine-work.md`). |
+| A single-request gain that costs throughput | If anyone sends concurrent requests, run N at once too. One change on the example machine gained single-request speed but cost 9% total throughput. |
+| Overfitting to the benchmark | Use short tests while searching and run the full suites only on the final candidate. |
+| Concurrency above the slot count | Extra requests queue or get 503s and distort the result. |
+| Runaway thinking | Cap `max_tokens` and count runs that hit the cap. |
+| Mismatched settings | Keep effort, temperature, top_p/top_k, `max_tokens`, seeds and concurrency the same on both sides, or say what differed. |
+| The wrong binary | Hash the engine binary in the running server before you report (`engine-work.md`). |
 
 ## 4. Finding the bottleneck
 
+Classify the bottleneck first: the right lever depends on it, and a lever aimed at the wrong one does nothing.
+
+| Bottleneck | Signs | Lever family |
+|---|---|---|
+| Expert misses (streaming MoE) | Expert-cache hit rate below ~98%, CPU expert work each window, prompt stages waiting on copies | Free VRAM for experts, CPU worker count, bigger prefill chunks |
+| Stages taking turns (layer split) | Each GPU busy only a fraction of the time, stages running one after another | Pipeline windows, layer split, card order |
+| Kernels (everything resident, single GPU or split) | A GPU near its memory bandwidth, kernel time dominating | Kernel mode switches, per-card tables, engine work |
+| Drafter | Low acceptance, or long draft time per window | Draft length, draft vocabulary, drafter placement |
+| Prompt chunking | Prefill far below decode-equivalent throughput, pipeline fill/drain visible per chunk | Chunk size, split balance |
+
 ### 4.1 Read the start log
 
-- **Experts resident?** `expert cache ... N of its M profiled pairs`, `decode expert cache hit rate`. Qwen4: every
-  pair resident (10,240 of 10,240) so caching never limited it. Hui: about half (12,202 of 24,576), about 5% of
-  lookups missing, about 70 CPU expert computations per window. Not resident means VRAM-bound; resident means
-  latency/compute. So kernel switches moved Hui under 3%, while levers that free VRAM for experts moved it 10-40%.
-- **CPU:** per-core sample during decode (`top -1`, `mpstat`). Pool workers spin at 100% while waiting, which looks
-  CPU-bound but isn't; a fully resident model leaves the pool idle.
-- **PCIe:** the engine probes each card's host-to-device bandwidth: `grep 'PCIe probe' <engine log>`. Gen3 x8 measured
-  6.2-6.7 GB/s and `pcie_frac` fell from the default 0.55 to 0.17-0.18. Stage hand-off goes through mapped pinned host
-  memory, about 40 KB per row, an estimated 0.5-1.5 ms a window (from reading the code, not timed). Not the bottleneck.
-- **VRAM per card:** `nvidia-smi --query-compute-apps`; the prompt path either "allocates its own buffers" or "borrows
-  N slots" (borrowing cost 14% prefill when the image reader shared a card).
+- **Experts:** lines like `expert cache ... N of its M profiled pairs` and the decode hit rate. Resident means every
+  pair fits; streaming means it does not.
+- **CPU:** sample per-core use during decode. Strata's pool workers spin while waiting, so 100% CPU does not mean CPU-bound.
+- **PCIe:** `grep 'PCIe probe' <engine log>` shows the host-to-device bandwidth per card. Gen3 x8 measured 6.2-6.7
+  GB/s on the example machine.
+- **VRAM:** check per-card use and whether the prompt path "allocates its own buffers" or "borrows N slots". Borrowing
+  can slow prefill.
 
 ### 4.2 Decode window timing (`STRATA_DECODE_TIMING=1`)
 
-Add the env switch to a copy of the profile and read the engine log: per-window verify and draft time, and tokens per
-window. Qwen4 at the start: **20.9 ms a window (verify 18.4, draft 2.2) for 2.16 tokens.** With
-`--pipeline-windows 2` the first sign was 15.8-17.5 ms a window at 1.85 tokens.
+Prints per-window verify and draft time and tokens per window. Example: 20.9 ms a window (verify 18.4, draft 2.2) for
+2.16 tokens.
 
-### 4.3 Per-card busy time (nsys)
+### 4.3 Per-GPU busy time
 
-Nsight Systems inside the image, attached to the server start, graph nodes traced:
+Profile the server with your vendor's system profiler (Nsight Systems on NVIDIA, `rocprofv3` or similar on AMD),
+send a request inside the capture window, and sum kernel time per device. For NVIDIA:
 
 ```sh
-nsys profile -t cuda --cuda-graph-trace=node --delay 75 --duration 12 -f true -o /data/nsys/<out> \
-  /opt/strata/terminal/bin/strata serve --profile /config/<profile>.json --output jsonl
+nsys profile -t cuda --cuda-graph-trace=node --delay 75 --duration 12 -f true -o <out> \
+  strata serve --profile <profile>.json --output jsonl
 ```
 
-Send a decode request inside the capture window (after the delay), then sum kernel time per device. For Qwen4 with
-serial windows:
+On the example machine's split, each GPU was busy only 19-25% of the time because the stages ran in turn. That
+pointed to pipeline windows, which overlap windows across GPUs. On a single GPU or a balanced split the picture will
+differ.
 
-- The four stages ran **one after another**, so each card was busy **19-25%** of the time. GPU time per window:
-  2080 Ti 4.4 ms, each 3060 5.1 ms, V100 5.8 ms (it also runs the head and the drafter).
-- Inside a stage about 45% was routed experts and 25% dense Q8_0 projections. The expert down projection took as long
-  as gate/up while reading half the bytes, which pointed at the kernel layout (expert mode 8).
-- 19-25% busy is what led to pipeline windows: when every card idles three quarters of the time, overlapping
-  consecutive windows is worth more than any single-kernel speed-up. After mode 8 and pipelining, the V100 was the
-  busiest card at 46%.
+`STRATA_VERIFY_PROFILE` crashed and Nsight Compute stalled the engine on that split. Test both on yours before
+relying on them.
 
-Tools that did not work on this split: `STRATA_VERIFY_PROFILE` crashed the engine, and Nsight Compute stalled it (it
-also needs root, and the Strata CLI refuses a runtime directory it does not own). Per-kernel numbers came from nsys.
+### 4.4 Prompt timing per stage (`STRATA_PREFILL_TIMING=1`)
 
-### 4.4 Prompt reading per stage (`STRATA_PREFILL_TIMING=1`)
+Prints each chunk's time on each stage. Use it to see whether time goes to compute, pipeline fill and drain (helped
+by smaller chunks and a lighter first stage), or waiting on expert copies (helped by bigger chunks).
 
-Prints each chunk's time on each stage. Qwen4: a 4,096-token chunk took about 650 ms on each of the first three
-cards and about 390 ms on the V100. A 16K prompt was four chunks over four stages, so most of its time went on
-filling and draining the pipeline; a 4K prompt (one chunk) ran the cards one after another. That pointed at smaller
-chunks and a lighter first stage (it also reads the embeddings and the per-layer table): 3,044 → 4,334.
+### 4.5 Predicting a change's payoff
 
-Hui: about 50% of each stage's prompt time was "wait copy", streaming missing experts over PCIe (about 6 GB per stage
-per chunk), so the opposite fix applied: fewer, bigger chunks.
+Before building something, look for counters that predict its gain. Example: a fork-only switch,
+`STRATA_PIPELINE_DEPTH3_STATS=1`, predicted that a third pipeline window would gain about 2%. It was built anyway and
+gained nothing.
 
-### 4.5 Pipeline depth counters (`STRATA_PIPELINE_DEPTH3_STATS=1`)
+## 5. Reproducing a measurement
 
-A fork-only switch that scores, without changing tokens, whether the drafter's guess for the window after the
-speculative one would have been on the path. Two starts, 4,765 windows: a third window would have been behind 4.5% of
-windows, about 2% of decode at best. A third window was built anyway and gave 0% to slightly negative. **Trust the
-counters.** Accounting worth knowing: a correct guess makes the next window cost about 7-8 ms instead of about 16 ms,
-but only 24-39% of guesses were right.
-
-### 4.6 Reproducing a measurement
-
-| Measurement | Switch or command | Output |
+| Measurement | How | Output |
 |---|---|---|
 | Window timing | `STRATA_DECODE_TIMING=1` in the profile env | engine log |
 | Prompt stage timing | `STRATA_PREFILL_TIMING=1` | engine log |
-| Per-card busy time | the nsys command above, then `nsys stats` per device | `.nsys-rep` |
-| PCIe link | read the start lines | engine log |
-| Speed sniff | your sniff script against the server URL (some models need `--effort none`) | jsonl |
-| Greedy check | 10 fixed prompts at temperature 0 | json per label |
-| Soak | N parallel jobs × many tasks against the served slot count | batch json and the engine log |
+| Per-GPU busy time | system profiler, then per-device kernel totals | profiler report |
+| PCIe bandwidth | start lines | engine log |
+| Speed | your sniff script | results file |
+| Same output | fixed greedy prompts | per-label results |
+| Stability | N parallel jobs × many tasks at the slot count | results and engine log |
 
-### 4.7 Not measured on the reference box
-
-Per-kernel timings with Nsight Compute, the hand-off cost (estimated from code), two-stage NVIDIA splits with pipeline
-windows, and anything on upstream newer than the check date.
+Switch names are from Strata 0.2.27. Check `git grep 'getenv("STRATA_'` in your version.

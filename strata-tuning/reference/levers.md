@@ -1,213 +1,181 @@
-# Levers: what each does and what it measured
+# Levers
 
-Kind says whether it is a command-line flag, an env switch in the profile's `env`, a file, or a fork build. All
-numbers are single-request decode in tok/s and prompt reading in tok/s from a short sniff, thinking off, temperature 0,
-on the reference box (see `methodology.md`). They show the size of effect, not what your hardware will do. Re-measure
-each lever on your own box.
+Levers are grouped by the bottleneck they address (see `methodology.md` section 4). For each one:
 
-"Qwen4" = a 35B-A3B MoE at Q6_K_XL, every expert in VRAM. "Hui" = a Flash-Next IQ3_S MoE, about half the experts in
-VRAM.
+- **Applies when** names the setups where it can matter.
+- **Test** says how to tell whether it helped.
+- **Example** gives the result on the example machine described in `methodology.md`. Your result can be larger,
+  smaller or the opposite.
 
-## Summary
+"Kind" says whether a lever is a command-line flag, an env switch in the profile's `env`, a file, or a fork build.
+Flag and switch names are from Strata 0.2.27; check them against your version.
 
-Work through these in roughly this order.
+## Quick index
 
-| Lever | Kind | Qwen4 effect | Hui effect | Keep? |
-|---|---|---|---|---|
-| Card set and order (fastest card last) | profile `gpu` | 77.5 → 102.7 decode, 16K prefill 2,091 → 3,030; fastest first was worse (90.5) | n/a | yes |
-| Hand-set layer split | profile `layer_split` | auto split collapsed prefill (1,470 vs 3,021) | same | yes, re-tune per model |
-| Quant choice | file | Q8 slower (95.9); IQ3 +12-15% decode, -18% prefill | n/a | Q6_K_XL for Qwen4 |
-| Slots / context | flags | 4 × 327,680 → 3 × 371,712 free up to 363K; 512K -24% and 1M -46% 16K prefill | 3 × 262,144 | 3 slots |
-| `--pipeline-windows 2` + `STRATA_PW_WITH_BATCH=1` + `STRATA_PIPELINE_HIT_MIN=0` | flag + env | 99.7 → 113.6; with mode 8, 133-137 | 62.5 → 69.8 | yes |
-| `STRATA_EXP_MODE=8` | env | serial 101.2 → 115.0, text identical | about 0 (miss-bound) | yes |
-| `--prefill 1536` + split `9,19,28` | flag | 16K 3,044 → 4,334; 4K 1,433 → 2,545; decode about -3% | n/a | yes (resident MoE) |
-| `--prefill-pipe 12288` | flag | not used | 16K 979 → 1,145 | yes (streaming MoE) |
-| English draft head (`draft_vocab_en.bin`) | file in drafter folder | 130.8-133.4 → 137.5 | noise | yes for English/code |
-| `--spec 2` (with the pipeline) | flag | 137.5 → 144.1 | `--spec 3` best (~75 vs 69.2 at 4) | Qwen4 2, Hui 3 |
-| `--kv-resident 20480` | flag | needed for context | expert slots +41%, decode 74.5 → 84.2, thinking 68.5 → 93.3, 16K +11% | yes |
-| `--pool-workers` = physical cores − 1 | flag | not tested (pool idle) | 74.5 → 82.7 (+10-20%) | yes for streaming MoE |
-| Image reader on a spare card | profile | 9.6 s → 1.9 s first token; on a shared card cost 14% prefill | n/a | spare card only |
-| `STRATA_ARGMAX_ROWS_SM70=1` | env | exact, neutral | not measured | harmless |
-| `STRATA_PIPED_CONCURRENT=1` | env | not A/B tested | not A/B tested | in the profiles |
-| CPU governor `performance` | OS | no measurable change (cores already at 3.4-3.8 GHz) | | owner's call |
-| Effort high vs xhigh | request | no gain at xhigh; ~6% more thinking | | high |
-| `--conversation-cache-slots 16` | flag | up to 16 parked; some evictions not parked with `--batch` + MTP | | 16 |
-| Fine-tune for shorter thinking (LoRA) | model | thinking -55%, coding -12-15 points | | not served |
-| `--pipeline-windows 3` | fork build | 130.9 vs 130.9; worse at `--spec 2` | not tried | no |
-| `STRATA_QFUSE=1` | env | changes the text | | no |
-| `STRATA_GU_NT512=1` | env | 132.7 vs 135.4 | | no |
-| `--mtp-q4` | flag | within noise, changes text | | no |
-| `STRATA_PIPELINE_LAZY_CHAIN=1` | env | 114 vs 115 before mode 8 | | no |
-| `STRATA_SPLIT_OVERLAP=1` | env | 105 vs 102 serial, ignored with pipeline windows | | no |
+| Lever | Kind | Bottleneck | Applies when |
+|---|---|---|---|
+| Card order | profile `gpu` list | stages, drafter | layer split over cards that differ |
+| Layer split | profile | stages, prefill | layer split |
+| Quant choice | model file | all | always |
+| Slots and context size | flags | VRAM | always |
+| Pipeline windows | flag + env | stages | layer split with speculative decoding |
+| Expert kernel mode | env | kernels | MoE |
+| Per-card tables | engine | kernels | cards of mixed compute capability |
+| Draft length, draft vocabulary, drafter placement | flag, file | drafter | speculative decoding |
+| Prefill chunk size | flag | prefill | always; direction depends on resident vs streaming |
+| KV in pinned RAM | flag | expert misses, VRAM | streaming MoE, or long contexts |
+| CPU worker count | flag | expert misses | streaming MoE |
+| Image reader placement | profile | prefill, VRAM | vision models with a spare card |
+| Conversation cache | flag | re-reading prompts | multi-turn clients |
 
-## Card order and layer split
+## Layout: card order, layer split, slots
 
-The last stage runs the output head and the MTP drafter, so put the fastest card last. Qwen4 with a V100 last
-decoded 102.7 where V100 first gave 90.5. Moving the drafter off the last card cost 8-14 tok/s
-(`STRATA_MTP_STAGE0=1`: 100-106 vs 114).
+### Card order
 
-Always set the split by hand; auto split collapsed prefill. Examples:
+The profile's `gpu` list sets which card runs which stage. The last stage also runs the output head and, with
+speculative decoding, the drafter. So the last card does more work per window than the others.
 
-| Model | Split | Decode | 16K prefill |
-|---|---|---:|---:|
-| Qwen4 | 10,20,30 (prefill 1536) | 145-149 | ~3,600 |
-| Qwen4 | 9,19,28 (prefill 1536) | ~141 | 4,308-4,334 |
-| Qwen4 | ±1 layer around 10,20,30 | within noise | |
-| Hui | 13,26,34 | ~75 | 1,143-1,146 |
-| Hui | 12,25,34 | ~78 | 1,149-1,151 |
+- **Applies when:** a layer split over cards that differ in speed, VRAM or link width.
+- **What to try:** every order that is practical, starting with the card that has the most headroom (speed and spare
+  VRAM) last. The best order depends on per-stage load, which also depends on the split, so re-tune the split for each
+  order you try.
+- **Test:** short sniff and a 16K prompt for each order, split re-tuned.
+- **Example:** with one V100 among slower cards, V100 last gave 102.7 decode and V100 first 90.5. After a later
+  hardware change (two 3060s and two V100s) the best order and split both changed. "Fastest last" was a good first guess on that
+  machine, not a rule. A card that is faster but has less VRAM, a slower link, or other work on it can lose.
 
-Later, on a different card set (two 3060s, then two V100s), the Qwen4 split became 8,16,28. Re-tune whenever the card
-set changes.
+### Layer split
 
-## Pipeline windows
+- **Applies when:** a layer split.
+- **What to try:** set it by hand. Balance per-stage time, not layer count: the first stage also reads embeddings, the
+  last runs the head and drafter. Move one or two layers at a time and measure decode and prefill together, since
+  they can move in opposite directions.
+- **Example:** auto split collapsed prefill (1,470 vs 3,021 tok/s on 16K). Two hand splits gave 145-149 decode with
+  ~3,600 prefill against ~141 decode with ~4,300 prefill. The choice depends on your goal.
 
-**What it does.** Starts the next decode window on the first cards while the last card still verifies this one.
-Without it the stages run one after another and each card is busy only 19-25% (nsys).
+### Quant choice
 
-- `--pipeline-windows 2`: opt-in on NVIDIA. The parser clamps values above 2.
-- `STRATA_PW_WITH_BATCH=1`: required with `--parallel`/`--batch`, or batch windows run without the pipeline.
-- `STRATA_PIPELINE_HIT_MIN=0`: the default gate (`theta 0.2`) held back windows that would have paid. A wrong guess
-  costs little (a fresh window took 20.2 ms against 20.9 serial). Two-prompt runs: 114.5-115.1 with the gate, 121.0
-  with every guess launched.
+- **Applies when:** always. Measure both speed and quality.
+- **Example:** for one 35B MoE, Q8 was slower than Q6_K_XL (95.9 vs 102.7), and an IQ3 quant gave +12-15% decode but
+  -18% prefill. A smaller quant can also make a streaming model resident, which changes which levers matter.
 
-| Config | Qwen4 | Hui |
-|---|---:|---:|
-| serial | 99.7-101.2 | 62.5 |
-| + pipeline, `HIT_MIN=0` | 113.6 | 69.8 |
-| + draft subset / `--spec 3` | 117.0 | 72.7 |
-| + mode 8 (all of it) | 133.1-137.2 | about 75-78 |
+### Slots and context size
 
-**How to test.** Add the three to a profile copy, run the sniff three times, run the 10-prompt greedy check (text
-differs from serial at near-tie words in 8 of 10 but repeats exactly start to start), and run N at once.
-**Cost.** Only a request decoding alone is pipelined; N-at-once throughput did not change (Hui 118.9 → 117.9).
-Prompt reading is unchanged.
+- **Applies when:** always. VRAM spent on KV for more slots or longer context is VRAM not spent on experts or buffers.
+- **Test:** the speeds you care about at the slot count and context you will serve.
+- **Example:** 3 slots of 363K cost nothing measurable against 4 of 327K. Raising context to 512K cost 24% prefill
+  and 1M cost 46%.
 
-**Three windows in flight (negative result).** The counters predicted about 2% best case; built anyway it gave 130.9
-vs 130.9 at `--spec 3` and 133.9-138.3 vs 138.9-141.8 at `--spec 2`. Wrong third windows hold up the first cards.
+## Stages taking turns (layer split)
 
-## Expert kernel mode 8 and per-card tables
+### Pipeline windows
 
-`STRATA_EXP_MODE=8` selects a different layout for the routed-expert kernels. The engine's per-card table
-(`nv_defaults`) already turns it on for some cards, but it applies per-card tables only when every visible card has
-the same compute capability. On a mixed box (sm_75, sm_86, sm_70) **no table applied at all**, so set the switch
-yourself.
+Starts the next decode window on the first cards while the last card still verifies the current one.
 
-| Measurement | Before | After |
-|---|---:|---:|
-| 3060 expert down projection, per layer-window | 112 µs | 39 µs |
-| 3060 gate/up | 117 µs | 73 µs |
-| Qwen4 decode, serial | 99.7-101.2 | 115.0 |
-| Qwen4 decode, pipelined | 116.4-117.0 | 133.1-137.2 |
-| Hui decode, serial | 62.5 | 64.2 |
+- **Applies when:** a layer split with speculative decoding where GPUs sit idle waiting on each other. On a single
+  GPU it has nothing to overlap. At 0.2.27 it was opt-in on NVIDIA and on by default on some AMD cards.
+- **Settings:** `--pipeline-windows 2`; `STRATA_PW_WITH_BATCH=1` if you use `--parallel`/`--batch`, or batch windows
+  run without the pipeline; `STRATA_PIPELINE_HIT_MIN=0` launches every guess instead of gating them. Whether the gate
+  helps depends on how much a wrong guess costs on your split. Measure both.
+- **Test:** sniff three times, greedy check (window changes alter near-tie words but should repeat start to start),
+  and N at once if throughput matters. Only a request decoding alone is pipelined.
+- **Example:** resident MoE 99.7 → 113.6 (133-137 with the kernel mode below). Streaming MoE 62.5 → 69.8.
+  Concurrent throughput was unchanged.
+- **Three windows** (fork build): counters predicted ~2% gain; measured 0% or worse.
 
-Greedy text identical, 10 of 10. Hui moves under 3% because it is miss-bound (CPU expert computations, not GPU kernels).
-The whole sm_86 or sm_70 table on top of mode 8: no gain.
+## Kernels
 
-## Drafter: `--spec`, `--spec-min-p`, draft head, placement
+### Expert kernel mode (`STRATA_EXP_MODE`)
 
-- **`--spec`** (draft length). Under the pipeline, shorter windows are accepted whole more often, so the next guess is
-  right more often. Qwen4: `--spec 4` 130 vs 137 at `--spec 3`; `--spec 2` 144.1 vs 137.5. Hui: `--spec 3` beats 4.
-- **`--spec-min-p`**: 0.5 kept. 0.3 was worse (131); 0.6 and 0.7 within noise.
-- **Draft head subset.** The drafter's output head can be limited to a token list, `draft_vocab.bin` in the drafter
-  folder. Starting from a related model's list (106,299 rows) when the vocabulary matches, then the repository's
-  `draft_vocab_en.bin` (English and code, 40,525 rows): Qwen4 137.5 vs 130.8-133.4 with the same text on English
-  probes. Chinese, Japanese and Korean get almost no drafts with it. `tools/draft_vocab.py` and setup's
-  `--draft-vocab en|cyrillic|fr|latin` can make another list.
-- **Placement.** Keep the drafter on the last card.
-- **Quant.** `--mtp-q4` (head or whole drafter in Q4_0): within noise, changes text. Not kept.
+Selects the layout of the routed-expert kernels.
 
-## Prompt reading: `--prefill` and `--prefill-pipe`
+- **Applies when:** MoE, when GPU kernel time is a large part of each window. A streaming MoE spends its time on
+  misses, so it gains little.
+- **Test:** sniff, greedy check (should be identical).
+- **Example:** mode 8 took the resident MoE from 101 to 115 serial, with identical text. The streaming MoE gained
+  under 3%.
 
-Resident MoE (compute-bound): smaller chunks overlap better across stages, and a lighter first stage helps.
+### Per-card tables
 
-| `--prefill`, split | 16K prompt | 4K prompt |
-|---|---:|---:|
-| 4096, 10,20,30 | 3,044 | 1,433 |
-| 2048, 10,20,30 | 3,548-3,594 | 1,935-1,985 |
-| 2048, 9,19,28 | 4,099-4,127 | 2,367-2,379 |
-| 2048, 8,18,28 | 3,989 | 2,345 |
-| **1536, 9,19,28** | **4,268-4,334** | **2,530-2,545** |
+Strata ships per-card default switches (`nv_defaults`). At 0.2.27 the engine applied them only when every visible card
+had the same compute capability.
 
-Greedy text identical for every chunk size.
+- **Applies when:** mixed cards. Your cards may run without their tuned defaults. Read the table for each card and try
+  its switches by hand.
+- **Example:** mode 8 was in one card's table but never applied on the mixed split until it was set by hand.
 
-Streaming MoE (half the experts over PCIe): the opposite. `--prefill-pipe 12288` (was 6144): 16K 979 → 1,145, with
-decode about 75 → 78. 24576 and 3072 within noise.
+### Smaller switches (example machine)
 
-## `--kv-resident`
-
-Keeps only the first N K/V cells per layer in VRAM and the rest in pinned RAM. On a model whose experts do not fit,
-the freed VRAM goes to the expert cache. On Hui with 10 workers:
-
-| Hui | Without | `--kv-resident 20480` |
-|---|---:|---:|
-| expert slots | 11,863 | 16,780 (+41%) |
-| short decode | 74.5 / 73.7 | 84.2 |
-| thinking decode | 68.5 / 71.2 | 93.3 |
-| 16K prompt | 1,146-1,149 | 1,275 |
-| 60K prompt / decode after | 2,277-2,288 / 73-77 | 2,425 / 94.5 |
-| hit rate at 60K | about 92% | 97.6% |
-
-40960 was no better (fewer experts). A fully resident model keeps every expert regardless; there it only sets how
-much K/V stays on the cards at long context.
-
-## CPU pool: `--pool-workers`, `--host-core`
-
-On the streaming MoE with a 10-core CPU: 10 workers left one unpinned; 9 workers gave 74.5 → 82.7 decode and 68.5 →
-83.4 thinking. 8 workers 78.7; `--host-core sibling` with 10 79.3; 14, 16 and 19 workers on hyperthreads did not help
-(19: 73.0). The engine default is already physical cores − 1 and warns about an unpinned worker, so drop an explicit
-setting rather than raise it. It matters little for a fully resident model.
-
-## Small switches
-
-- **`STRATA_ARGMAX_ROWS_SM70=1`**: an exact multi-block greedy argmax for Volta. The plain argmax took 55 µs four
-  times a window on the V100, on the critical path. Exact and neutral.
-- **`STRATA_PIPED_CONCURRENT=1`**: lets slots decode while a prompt is read. Upstream's 3× V100 numbers: writers 9-33
-  → 29-47 tok/s beside a 45K read, the reader about 25% slower.
-- **`--vram-reserve-mib`, `--vram-reserve-later-mib`**: headroom left free on each card. Not measured.
-
-## Conversation cache and `--batch-mtp` (parking)
-
-With `--batch`/`--parallel` and the MTP drafter but no `--batch-mtp`, a slot taken by a new conversation is often not
-parked first ("slot 1 not parked before its overwrite ... without --batch-mtp"). Counted in engine logs: 71 of 185
-not parked on one model, 19 of 167 on another. On a layer split `--batch-mtp` is refused, so today you cannot have
-both the drafter and full parking. A dropped conversation is read again in full when it returns.
-
-## Fused prompt kernels (`STRATA_PF_FUSED`)
-
-Stock 0.2.27 on a mixed split stopped prompt reading on one Flash-Next quant with "the fused layout's MoE buffers are
-too small for layer 12's expert path". Workarounds: `STRATA_PF_FUSED=0` (native int8 kernels), or a fork build where
-each stage decides fused layers for its own card. The fix gained 8-11% on long prompts (52K / 130K: 1,946 / 2,469 vs
-1,803 / 2,227) with decode unchanged. Upstream fixed the same bug in a later release.
-
-## Split keeps only the Q8_0 hyper-connection rows (hc-skip)
-
-With a GGUF that stores `blk.*.hc_{attn,ffn}_{down,up}` as Q8_0, `STRATA_HC_Q8` is on by default on CUDA and decode
-reads those rows. One GPU drops the pack's `--compat-bf16` copies and dequantizes the Q8_0 rows into scratch for
-prompt reading; a layer split kept both forms. A fork build makes a split skip the copies too, only when the GGUF
-itself carries Q8_0 rows. Results on the reference box:
-
-| | Qwen4 base | Qwen4 hc-skip | Flash-Next quant base | hc-skip |
-|---|---:|---:|---:|---:|
-| Expert slots | all resident | all resident | 15,990 | 16,444 (+454) |
-| Decode, thinking off | 148.8 / 149.0 | 148.8 / 145.1 | 81.0 / 80.7 | 79.4 / 82.7 |
-| 16K prompt | 4,715 / 4,766 | 4,687 / 4,724 | 1,209 / 1,216 | 1,231 / 1,237 |
-| Greedy text, 10 prompts | | 10/10 identical | | 5/10 identical to base |
-
-For the resident model the 576 MiB just stays free; for the streaming one it becomes expert slots; speed is within
-noise. A streaming MoE's greedy text is not repeatable between two starts of the same engine (the adaptive expert
-cache), so only the resident model's 10/10 proves the change is exact.
-
-## Tried, no gain
-
-| Tried | Result |
+| Switch | Result |
 |---|---|
-| upstream `main` binary at the time | same as the release, 102 serial |
-| 1 slot vs 4 slots, single request | 101.9 both |
-| `STRATA_VERIFY_PROFILE` | crashes on this split |
-| Streaming MoE: mode 8, `--spec 2`, English head, other splits, argmax rows | 75-80 decode, 16K 1,130-1,154, all noise |
-| Swapping the image reader onto a GPU that serves prompts | -14% prefill |
+| `STRATA_ARGMAX_ROWS_SM70=1` | exact, neutral (Volta only) |
+| `STRATA_QFUSE=1` | changed the text; rejected |
+| `STRATA_GU_NT512=1` | 132.7 vs 135.4; rejected |
+| `STRATA_PIPELINE_LAZY_CHAIN=1` | no gain |
+| `STRATA_SPLIT_OVERLAP=1` | small gain serial, ignored with pipeline windows |
 
-## Hardware levers discussed, not done
+## Drafter (speculative decoding)
 
-More VRAM (a 32 GB V100 or more 16 GB cards), mainly for a streaming MoE's expert hit rate. x16 lanes matter only
-while experts miss. P2P helps little with a layer split.
+- **Draft length (`--spec`).** Applies with any drafter. Shorter drafts are accepted whole more often, and under
+  pipeline windows that makes the next guess right more often. Example: the resident MoE was best at 2, the streaming one at
+  3. Sweep it.
+- **`--spec-min-p`.** Example: 0.5 best; 0.3 worse; 0.6-0.7 within noise.
+- **Draft vocabulary.** A `draft_vocab.bin` in the drafter folder limits the drafter's output head to a token list.
+  Applies when your traffic is mostly in the languages the list covers. Example: an English-and-code list (40,525
+  rows) gave 137.5 vs ~132. Text in other scripts gets almost no drafts with it. Strata has tools to build lists for
+  other languages.
+- **Drafter placement.** Example: moving the drafter off the last card to the first cost 8-14 tok/s. It also took
+  VRAM from that card.
+- **Drafter quantization (`--mtp-q4`).** Example: within noise and it changed the text; not kept.
+
+## Prompt reading (prefill)
+
+- **`--prefill` (chunk size).** Applies to resident models where prefill is compute-bound across stages: smaller
+  chunks overlap better. Example: 4096 → 1536 with a rebalanced split took 16K prefill from 3,044 to 4,334, with
+  decode about -3%.
+- **`--prefill-pipe`.** Applies to streaming models, where stages wait on expert copies: bigger chunks amortize the
+  copies. Example: 6144 → 12288 took 16K prefill from 979 to 1,145.
+- **Fused prompt kernels (`STRATA_PF_FUSED`).** On one mixed split, 0.2.27 failed with "fused layout's MoE buffers
+  are too small". `STRATA_PF_FUSED=0` works around it; a later release fixed it.
+
+## Expert misses and VRAM (streaming MoE)
+
+### KV in pinned RAM (`--kv-resident N`)
+
+Keeps the first N K/V cells per layer in VRAM and the rest in pinned host RAM.
+
+- **Applies when:** a streaming MoE (freed VRAM becomes expert cache), or contexts too long for VRAM. On a fully
+  resident model it only moves KV.
+- **Cost:** pinned RAM per slot, and possible long-context decode loss. Test both.
+- **Example (streaming MoE, N=20480):** expert slots +41%, decode 74.5 → 84.2, thinking decode 68.5 → 93.3, 16K
+  prefill +11%, 60K hit rate 92% → 97.6%. N=40960 was worse.
+
+### CPU workers (`--pool-workers`, `--host-core`)
+
+- **Applies when:** a streaming MoE, where the CPU computes missed experts.
+- **Example:** on a 10-core CPU, 9 workers beat 10 (74.5 → 82.7) because 10 left one unpinned. Hyperthread counts
+  (14-19) did not help. The 0.2.27 default is physical cores minus one, so check before overriding it.
+
+## Other
+
+- **Image reader placement.** On a spare card, first-token time for a large image dropped from 9.6 s to 1.9 s. On a
+  card that also serves prompts it cost 14% prefill.
+- **Conversation cache (`--conversation-cache-slots`).** Keeps parked conversations so they aren't re-read. At 0.2.27,
+  with `--batch` plus a drafter and no `--batch-mtp`, some evictions were not parked, and `--batch-mtp` was refused on a
+  layer split. Count "not parked" lines in your log.
+- **CPU governor `performance`.** No measurable change on the example machine. Cores already ran at full clock.
+- **Thinking effort.** Higher effort gave no measurable quality gain there and ~6% more thinking. Measure on your tasks.
+- **Fine-tunes that shorten thinking.** One LoRA cut thinking 55% and coding pass rate 12-15 points. Test quality, not
+  only speed.
+
+## Tried with no gain on the example machine
+
+Upstream `main` at the time (same as the release), 1 vs 4 slots for a single request (same), `STRATA_VERIFY_PROFILE`
+(crashed on that split). On the streaming MoE: mode 8, `--spec 2`, the English draft vocab and other splits were all
+within noise. Each could still help elsewhere.
+
+## Hardware
+
+For a streaming MoE, more VRAM raises the expert hit rate and outweighs most settings. Wider PCIe links matter while
+experts miss and little once they are resident. P2P mattered little with a layer split, since stages pass small
+activations.
