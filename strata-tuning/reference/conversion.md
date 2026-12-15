@@ -131,7 +131,7 @@ checkpoint:
 
 - **Use the BF16 donor:** do the steps below.
 - **Skip:** keep the pack as built. Record "donor skipped by the owner" and the BF16 table, and carry on. Skipping is a
-  normal choice, not a failure.
+  normal choice.
 
 Never apply a donor without a yes for this model, and don't ask again for the same pack unless something changes.
 

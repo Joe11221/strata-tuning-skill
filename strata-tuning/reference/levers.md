@@ -100,7 +100,7 @@ yourself.
 | Qwen4 decode, pipelined | 116.4-117.0 | 133.1-137.2 |
 | Hui decode, serial | 62.5 | 64.2 |
 
-Greedy text identical, 10 of 10. Hui barely moves because it is miss-bound (CPU expert computations, not GPU kernels).
+Greedy text identical, 10 of 10. Hui moves under 3% because it is miss-bound (CPU expert computations, not GPU kernels).
 The whole sm_86 or sm_70 table on top of mode 8: no gain.
 
 ## Drafter: `--spec`, `--spec-min-p`, draft head, placement

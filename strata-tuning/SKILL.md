@@ -5,9 +5,9 @@ description: Bring up, convert, tune and benchmark LLMs on a Strata inference se
 
 # Strata: bring-up, tuning, benchmarking
 
-A method for getting a model running on a Strata server, finding out where the time goes, turning one lever at a
-time, and reporting what ran. The worked numbers come from one mixed-GPU box (see `reference/levers.md`); your
-hardware will differ, so treat them as examples of the size of effect, not as targets.
+A method for getting a model running on a Strata server, finding where the time goes, turning one lever at a time,
+and reporting what ran. The numbers come from one mixed-GPU box (see `reference/levers.md`). Your hardware will
+differ, so read them as the size of effect to expect and set your own targets.
 
 On the reference box this process took a 35B-A3B MoE from about 77 to about 141 tok/s decode and a half-resident
 IQ3 MoE from about 50 to 85-95 tok/s.
@@ -33,7 +33,7 @@ These come from real mistakes (`reference/mistakes.md`). Don't bend them without
    card says so and the owner agrees. An engine warning is not a reason; check the card.
 3. **Never change weights or precision unasked.** Main weights stay byte-identical to what was published. If a
    conversion needs a type change (re-encode, donor tensors), stop, explain the options and let the owner pick.
-4. **Report exactly what ran.** Every flag, env switch, image and binary hash, model revision. Which experiments to
+4. **Report what ran.** Every flag, env switch, image and binary hash, model revision. Which experiments to
    include is the owner's call; how a reported run is described is not.
 5. **Don't disturb other users.** Wait for the server to be idle before switching models, tell other users before and
    after a switch window, and leave GPUs reserved for other services alone.
@@ -78,8 +78,8 @@ These come from real mistakes (`reference/mistakes.md`). Don't bend them without
 ## Delegation
 
 Long runs (downloads, conversions, benches) go to a background helper with a full brief: the rules above, the paths,
-the end state. Messages to a running helper only arrive between its tool calls, so a long blocking command delays
-them; prefer short steps. Engine source changes go to the engine maintainer, not into a profile tweak.
+the end state. A running helper receives messages only between its tool calls, so a long blocking command delays
+them. Prefer short steps. Engine source changes go to the engine maintainer, not into a profile tweak.
 
 When handing work to an engine agent that does not load this skill, start the brief with: "Read `SKILL.md` and
 `reference/engine-work.md`, `methodology.md`, `levers.md`, `mistakes.md` first; read `reference/reporting.md` before

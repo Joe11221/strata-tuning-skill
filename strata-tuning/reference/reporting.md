@@ -1,6 +1,6 @@
 # Reporting standard
 
-A report says exactly what ran so anyone can rerun it. Use this shape for doc sections, issue comments and benchmark
+A report lists what ran so anyone can rerun it. Use this shape for doc sections, issue comments and benchmark
 pull requests.
 
 ## Provenance (always)

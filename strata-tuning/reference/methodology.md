@@ -61,7 +61,7 @@ Write the scripts you need around the server's OpenAI-compatible API; the shape 
 - **Experts resident?** `expert cache ... N of its M profiled pairs`, `decode expert cache hit rate`. Qwen4: every
   pair resident (10,240 of 10,240) so caching never limited it. Hui: about half (12,202 of 24,576), about 5% of
   lookups missing, about 70 CPU expert computations per window. Not resident means VRAM-bound; resident means
-  latency/compute. This is why kernel switches barely moved Hui and VRAM-for-experts levers did.
+  latency/compute. So kernel switches moved Hui under 3%, while levers that free VRAM for experts moved it 10-40%.
 - **CPU:** per-core sample during decode (`top -1`, `mpstat`). Pool workers spin at 100% while waiting, which looks
   CPU-bound but isn't; a fully resident model leaves the pool idle.
 - **PCIe:** the engine probes each card's host-to-device bandwidth: `grep 'PCIe probe' <engine log>`. Gen3 x8 measured
