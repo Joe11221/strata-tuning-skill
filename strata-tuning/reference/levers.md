@@ -176,6 +176,9 @@ within noise. Each could still help elsewhere.
 
 ## Hardware
 
+Measure the bus first (`methodology.md` section 4.6): check the negotiated link, the shared-uplink bandwidth, the copy
+wait against the bytes moved, and the hand-off gaps. Then decide whether a hardware change would help.
+
 For a streaming MoE, more VRAM raises the expert hit rate and outweighs most settings. Wider PCIe links matter while
 experts miss and little once they are resident. P2P mattered little with a layer split, since stages pass small
 activations.
